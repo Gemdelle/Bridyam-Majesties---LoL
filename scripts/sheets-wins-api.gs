@@ -8,10 +8,11 @@
  *   MASTERY   → ranked_id | username | champion_id | champion_level | champion_points
  *   FEED      → feed events
  *   SKINS     → ranked_id | username | skin_name | champ_name | rarity | image_url | skin_lines
+ *   VISITS    → WHEN | CITY | REGION | COUNTRY | LA_PLATA | TIMEZONE | PATH | DEVICE
  *
  * INIT_* = season baseline frozen once via action: 'freezeBaselines'
  * Paste → Save → Deploy → Manage deployments → Edit → New version → Deploy
- * (SKINS tab is auto-created on first append if missing)
+ * (SKINS / VISITS tabs are auto-created on first append if missing)
  */
 
 const ACCOUNTS_SHEET = 'ACCOUNTS';
@@ -19,6 +20,7 @@ const ESSENCERS_SHEET = 'ESSENCERS';
 const MASTERY_SHEET = 'MASTERY';
 const FEED_SHEET = 'FEED';
 const SKINS_SHEET = 'SKINS';
+const VISITS_SHEET = 'VISITS';
 
 function getSheet_(name) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -507,6 +509,42 @@ function appendFeed_(item) {
   return { ok: true, id: Number(item.id) || nextId, createdAt };
 }
 
+/** Access log: timestamp + approx city (La Plata check) */
+function ensureVisitsSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(VISITS_SHEET);
+  if (!sheet) {
+    sheet = ss.insertSheet(VISITS_SHEET);
+    sheet.appendRow([
+      'WHEN',
+      'CITY',
+      'REGION',
+      'COUNTRY',
+      'LA_PLATA',
+      'TIMEZONE',
+      'PATH',
+      'DEVICE'
+    ]);
+  }
+  return sheet;
+}
+
+function appendVisit_(item) {
+  const sheet = ensureVisitsSheet_();
+  const when = item.when || new Date().toISOString();
+  sheet.appendRow([
+    when,
+    String(item.city || ''),
+    String(item.region || ''),
+    String(item.country || ''),
+    item.laPlata === true || String(item.laPlata).toUpperCase() === 'YES' ? 'YES' : 'NO',
+    String(item.timezone || ''),
+    String(item.path || ''),
+    String(item.device || '').slice(0, 180)
+  ]);
+  return { ok: true, when: when };
+}
+
 /** Manual / victorious / legacy skins shared for everyone */
 function ensureSkinsSheet_() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -665,6 +703,15 @@ function doPost(e) {
     if (body.action === 'appendSkin' || body.skin) {
       const item = body.skin || body;
       const result = appendManualSkin_(item);
+      return ContentService
+        .createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // Append page visit (approx city via client IP geo)
+    if (body.action === 'appendVisit' || body.visit) {
+      const item = body.visit || body;
+      const result = appendVisit_(item);
       return ContentService
         .createTextOutput(JSON.stringify(result))
         .setMimeType(ContentService.MimeType.JSON);

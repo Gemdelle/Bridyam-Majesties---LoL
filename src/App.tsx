@@ -1,5 +1,5 @@
 import { BrowserRouter, Route, Routes, Navigate, useLocation } from 'react-router-dom'
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useEffect } from 'react'
 import './App.scss'
 import { Nav } from './components/Nav/Nav'
 import { useAuthContext } from './contexts/AuthContext'
@@ -12,6 +12,7 @@ import Tutorial from './components/Tutorial'
 import { NotificationWrapper } from './components/NotificationWrapper'
 import AchievementPopup from './components/AchievementPopup'
 import { useAchievementNotifications } from './hooks/useAchievementNotifications'
+import { logPageVisit } from './services/visitLogService'
 // import Accounts from './pages/Accounts/Accounts'
 import Mastery from './pages/Mastery/Mastery'
 import Ranked from './pages/Ranked/Ranked'
@@ -37,6 +38,11 @@ function AppContent() {
   const { isAuthenticated, user } = useAuthContext();
   const location = useLocation();
   const { currentAchievement, closeAchievement } = useAchievementNotifications();
+
+  // Access log → Sheet VISITS (approx city / La Plata yes-no)
+  useEffect(() => {
+    void logPageVisit();
+  }, []);
 
   // Check if user has a pet
   const hasPet = () => {
