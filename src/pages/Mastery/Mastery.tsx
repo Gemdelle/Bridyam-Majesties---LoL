@@ -3,7 +3,7 @@ import styles from './Mastery.module.scss';
 import Filter, { type FilterOption } from '../../components/Filter';
 import { fetchRankedData, type RankedData } from '../../services/apiRankedsService';
 import { fetchChampions, type Champion, getRiotIdForChampion } from '../../services/championsService';
-import { type MasteryData, updateMasteries } from '../../services/apiMasteriesService';
+import { type MasteryData } from '../../services/apiMasteriesService';
 import { masteryCacheService } from '../../services/masteryCacheService';
 import { usePermissions } from '../../hooks/usePermissions';
 import CacheStatus from '../../components/CacheStatus/CacheStatus';
@@ -98,21 +98,48 @@ const Mastery: React.FC = () => {
         loadChampions();
     }, []);
 
-    // --- Cargar datos de masteries ---
+    // --- Cargar datos de masteries (misma lista que Champions) ---
     useEffect(() => {
+        let active = true;
+        const unsubscribe = masteryCacheService.subscribe((data) => {
+            if (active) setMasteryData(data);
+        });
+
         const loadMasteries = async () => {
             try {
                 setMasteryLoading(true);
-                const data = await masteryCacheService.getMasteries(); // Use shared cache
-                setMasteryData(data);
+                const data = await masteryCacheService.getMasteries();
+                if (active) setMasteryData(data);
             } catch (err) {
-                setError(err instanceof Error ? err.message : 'Error loading mastery data');
+                if (active) setError(err instanceof Error ? err.message : 'Error loading mastery data');
             } finally {
-                setMasteryLoading(false);
+                if (active) setMasteryLoading(false);
             }
         };
 
         loadMasteries();
+        return () => {
+            active = false;
+            unsubscribe();
+        };
+    }, []);
+
+    // Pick up edits made on Champions (or another tab) when this page is shown again
+    useEffect(() => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const handleVisibilityChange = () => {
+            if (document.visibilityState !== 'visible') return;
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => {
+                void masteryCacheService.refresh();
+            }, 1500);
+        };
+
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+        return () => {
+            document.removeEventListener('visibilitychange', handleVisibilityChange);
+            if (timer) clearTimeout(timer);
+        };
     }, []);
 
 
@@ -310,56 +337,29 @@ const Mastery: React.FC = () => {
         console.log('handleMasteryLevelChange called:', { rankedId, championId, newLevel });
 
         const riotChampionId = getRiotIdForChampion(championId);
-        const mastery = masteryData.find(m => m.ranked_id === rankedId && m.champion_id === riotChampionId);
+        const mastery = masteryCacheService.getSnapshot().find(
+            (m) => m.ranked_id === rankedId && m.champion_id === riotChampionId
+        );
+
+        const masteryToUpdate: MasteryData = mastery
+            ? { ...mastery, champion_level: newLevel }
+            : {
+                  id: null,
+                  ranked_id: rankedId,
+                  username: rankedData.find(r => r.id === rankedId)?.username || '',
+                  champion_id: riotChampionId,
+                  champion_level: newLevel,
+                  champion_points: 0,
+                  champion_points_since_last_level: 0,
+                  champion_points_until_next_level: 0,
+                  chest_granted: false,
+                  last_play_time: new Date().toISOString()
+              };
+
+        setActiveMasteryDropdown(null);
 
         try {
-            let masteryToUpdate: MasteryData;
-
-            if (mastery) {
-                console.log('Existing mastery found, updating level...');
-
-                // Update existing mastery
-                masteryToUpdate = {
-                    ...mastery,
-                    champion_level: newLevel
-                };
-            } else {
-                console.log('No existing mastery found, creating new one...');
-
-                // Create new mastery entry
-                masteryToUpdate = {
-                    id: null, // Let backend assign ID
-                    ranked_id: rankedId,
-                    username: rankedData.find(r => r.id === rankedId)?.username || '',
-                    champion_id: riotChampionId,
-                    champion_level: newLevel,
-                    champion_points: 0,
-                    champion_points_since_last_level: 0,
-                    champion_points_until_next_level: 0,
-                    chest_granted: false,
-                    last_play_time: new Date().toISOString()
-                };
-            }
-
-            console.log('Updating mastery locally:', masteryToUpdate);
-
-            // Update local state
-            let updatedMasteryData: MasteryData[];
-            if (mastery) {
-                updatedMasteryData = masteryData.map(m => 
-                    m.ranked_id === rankedId && m.champion_id === riotChampionId
-                        ? { ...m, champion_level: newLevel }
-                        : m
-                );
-            } else {
-                updatedMasteryData = [...masteryData, masteryToUpdate];
-            }
-            setMasteryData(updatedMasteryData);
-
-            // Save changed row to Sheet (mode set = respect manual edit)
-            await updateMasteries([masteryToUpdate], 'set');
-            masteryCacheService.invalidateCache();
-            setActiveMasteryDropdown(null);
+            await masteryCacheService.persistMasteries([masteryToUpdate]);
             console.log('Data updated successfully');
         } catch (error) {
             console.error('Error updating masteries in backend:', error);

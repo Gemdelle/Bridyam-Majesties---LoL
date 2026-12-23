@@ -91,10 +91,55 @@ function saveJsonPlugin() {
           req.on('data', (chunk: any) => { body += chunk; });
           req.on('end', () => {
             try {
-              const data = JSON.parse(body);
+              const incoming = JSON.parse(body);
               const filePath = path.resolve(__dirname, 'public/data/masteries.json');
-              fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
-              console.log('✅ Masteries saved to:', filePath);
+              let existing: any[] = [];
+              if (fs.existsSync(filePath)) {
+                try {
+                  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+                  if (Array.isArray(parsed)) existing = parsed;
+                } catch {
+                  existing = [];
+                }
+              }
+
+              const byAccount = new Map<number, { ranked_id: number; username: string; masteries: any[] }>();
+              for (const entry of existing) {
+                const rankedId = Number(entry?.ranked_id) || 0;
+                if (!rankedId) continue;
+                byAccount.set(rankedId, {
+                  ranked_id: rankedId,
+                  username: String(entry.username || ''),
+                  masteries: Array.isArray(entry.masteries) ? entry.masteries : []
+                });
+              }
+
+              const incomingList = Array.isArray(incoming) ? incoming : [];
+              for (const entry of incomingList) {
+                const rankedId = Number(entry?.ranked_id) || 0;
+                if (!rankedId) continue;
+                const current = byAccount.get(rankedId) || { ranked_id: rankedId, username: '', masteries: [] };
+                if (entry.username) current.username = String(entry.username);
+                const byChamp = new Map<number, any>();
+                for (const mastery of current.masteries) {
+                  const championId = Number(mastery?.champion_id) || 0;
+                  if (championId) byChamp.set(championId, mastery);
+                }
+                for (const mastery of entry.masteries || []) {
+                  const championId = Number(mastery?.champion_id) || 0;
+                  if (!championId) continue;
+                  byChamp.set(championId, {
+                    champion_id: championId,
+                    champion_level: Number(mastery.champion_level) || 0,
+                    champion_points: Number(mastery.champion_points) || 0
+                  });
+                }
+                current.masteries = [...byChamp.values()];
+                byAccount.set(rankedId, current);
+              }
+
+              fs.writeFileSync(filePath, JSON.stringify([...byAccount.values()], null, 2));
+              console.log('✅ Masteries merged into:', filePath);
               res.writeHead(200, { 'Content-Type': 'application/json' });
               res.end(JSON.stringify({ success: true }));
             } catch (e) {

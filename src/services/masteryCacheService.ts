@@ -1,15 +1,25 @@
-import { fetchMasteryData, type MasteryData } from './apiMasteriesService';
+import { fetchMasteryData, updateMasteries, type MasteryData } from './apiMasteriesService';
 import { CACHE_CONFIG } from '../config/cacheConfig';
 
+type MasteryListener = (data: MasteryData[]) => void;
+
+const masteryKey = (rankedId: number, championId: number): string =>
+    `${Number(rankedId) || 0}:${Number(championId) || 0}`;
+
 /**
- * Servicio de caché centralizado para datos de masteries
- * Evita múltiples requests al backend desde diferentes páginas (Accounts, Champions, Mastery)
+ * One mastery list for Mastery, Champions, and the other pages.
+ * Edits land here immediately, then get written to the Sheet.
+ * Pending edits stay on top of a slower Sheet read so both screens match.
  */
 class MasteryCacheService {
     private static instance: MasteryCacheService;
     private cache: MasteryData[] | null = null;
     private cacheTimestamp: number | null = null;
     private cachePromise: Promise<MasteryData[]> | null = null;
+    private fetchGen = 0;
+    private overrides = new Map<string, MasteryData>();
+    private listeners = new Set<MasteryListener>();
+    private writeQueue: Promise<unknown> = Promise.resolve();
     
     // TTL (Time To Live) de la caché en milisegundos
     // Configurado desde cacheConfig.ts
@@ -54,6 +64,76 @@ class MasteryCacheService {
         return isValid;
     }
 
+    private emit(data: MasteryData[]): void {
+        this.listeners.forEach((listener) => listener(data));
+    }
+
+    private applyOverrides(data: MasteryData[]): MasteryData[] {
+        if (this.overrides.size === 0) {
+            return data.map((row) => ({ ...row }));
+        }
+
+        const next = data.map((row) => {
+            const pending = this.overrides.get(masteryKey(row.ranked_id, row.champion_id));
+            return pending ? { ...row, ...pending } : { ...row };
+        });
+        const seen = new Set(next.map((row) => masteryKey(row.ranked_id, row.champion_id)));
+
+        for (const pending of this.overrides.values()) {
+            const key = masteryKey(pending.ranked_id, pending.champion_id);
+            if (!seen.has(key)) next.push({ ...pending });
+        }
+
+        return next;
+    }
+
+    /** Drop overrides the Sheet has already caught up with. */
+    private reconcile(sheetRows: MasteryData[]): MasteryData[] {
+        for (const row of sheetRows) {
+            const key = masteryKey(row.ranked_id, row.champion_id);
+            const pending = this.overrides.get(key);
+            if (pending && Number(pending.champion_level) === Number(row.champion_level)) {
+                this.overrides.delete(key);
+            }
+        }
+        return this.applyOverrides(sheetRows);
+    }
+
+    /** Latest list, including edits that are not in the Sheet yet. */
+    public getSnapshot(): MasteryData[] {
+        return this.cache ? this.applyOverrides(this.cache) : this.applyOverrides([]);
+    }
+
+    public subscribe(listener: MasteryListener): () => void {
+        this.listeners.add(listener);
+        if (this.cache) listener(this.cache);
+        return () => {
+            this.listeners.delete(listener);
+        };
+    }
+
+    /** Show these rows everywhere immediately, even before the Sheet responds. */
+    public patchMasteries(rows: MasteryData[]): MasteryData[] {
+        rows.forEach((row) => {
+            this.overrides.set(masteryKey(row.ranked_id, row.champion_id), { ...row });
+        });
+        const merged = this.applyOverrides(this.cache ?? []);
+        this.cache = merged;
+        this.cacheTimestamp = Date.now();
+        this.emit(merged);
+        return merged;
+    }
+
+    public clearOverrides(rows: MasteryData[]): void {
+        rows.forEach((row) => {
+            const key = masteryKey(row.ranked_id, row.champion_id);
+            const pending = this.overrides.get(key);
+            if (pending && Number(pending.champion_level) === Number(row.champion_level)) {
+                this.overrides.delete(key);
+            }
+        });
+    }
+
     /**
      * Obtiene los datos de masteries (desde caché o backend)
      * Si múltiples páginas llaman a este método simultáneamente,
@@ -75,16 +155,22 @@ class MasteryCacheService {
 
         // Hacer la request al backend
         console.log('🌐 Fetching mastery data from backend...');
+        const gen = ++this.fetchGen;
         this.cachePromise = fetchMasteryData()
             .then(data => {
-                this.cache = data;
+                if (gen !== this.fetchGen) {
+                    return this.cache ?? data;
+                }
+                const merged = this.reconcile(data);
+                this.cache = merged;
                 this.cacheTimestamp = Date.now();
                 this.cachePromise = null;
-                console.log(`✅ Mastery cache updated (${data.length} entries)`);
-                return data;
+                this.emit(merged);
+                console.log(`✅ Mastery cache updated (${merged.length} entries)`);
+                return merged;
             })
             .catch(error => {
-                this.cachePromise = null;
+                if (gen === this.fetchGen) this.cachePromise = null;
                 console.error('❌ Error fetching mastery data:', error);
                 throw error;
             });
@@ -92,12 +178,40 @@ class MasteryCacheService {
         return this.cachePromise;
     }
 
+    /** Write manual edits to the Sheet without hiding them while the write finishes. */
+    public persistMasteries(rows: MasteryData[]): Promise<MasteryData[]> {
+        this.patchMasteries(rows);
+        const run = this.writeQueue.then(() => this.writeThrough(rows));
+        this.writeQueue = run.then(
+            () => undefined,
+            () => undefined
+        );
+        return run;
+    }
+
+    private async writeThrough(rows: MasteryData[]): Promise<MasteryData[]> {
+        try {
+            await updateMasteries(rows, 'set');
+            return await this.refresh();
+        } catch (error) {
+            this.clearOverrides(rows);
+            await this.refresh();
+            throw error;
+        }
+    }
+
+    public async refresh(): Promise<MasteryData[]> {
+        this.invalidateCache();
+        return this.getMasteries();
+    }
+
     /**
-     * Invalida la caché manualmente
-     * Útil cuando se actualiza una mastery y quieres forzar un refresh
+     * Invalida la caché manualmente.
+     * Pending edits are kept so a slow Sheet read cannot roll them back.
      */
     public invalidateCache(): void {
         console.log('🗑️ Mastery cache invalidated');
+        this.fetchGen += 1;
         this.cache = null;
         this.cacheTimestamp = null;
         this.cachePromise = null;

@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import styles from './Champions.module.scss';
 import { fetchChampions, type Champion, getRiotIdForChampion } from '../../services/championsService';
-import { type MasteryData, updateMasteries } from '../../services/apiMasteriesService';
+import { type MasteryData } from '../../services/apiMasteriesService';
+import { fetchRankedData } from '../../services/apiRankedsService';
+import { isClaimedEssencer } from '../../services/sheetsWinsService';
 import { masteryCacheService } from '../../services/masteryCacheService';
-import { getEssencerList, getEssencerFavorites, saveEssencerFavorites, loadFavoritesFromFile } from '../../services/favoritesService';
+import { getEssencerFavorites, saveEssencerFavorites, loadFavoritesFromFile } from '../../services/favoritesService';
 import ChampionProgress from '../../components/ChampionProgress/ChampionProgress';
-import CacheStatus from '../../components/CacheStatus/CacheStatus';
 import { playClickSound } from '../../utils/soundUtils';
 
 interface RankedAccount {
@@ -34,6 +35,21 @@ interface ChampionMasteryDetail {
 
 type ViewState = 'list' | 'essencer' | 'selector';
 type ListMode = 'essencer' | 'account';
+
+/** Unique claimed essencers that have at least one ranked account assigned. */
+const collectAssignedEssencerNames = (accounts: Array<{ name?: string; essencer?: string }>): string[] => {
+    const names = new Map<string, string>();
+
+    accounts.forEach((account) => {
+        const raw = (account.name || account.essencer || '').trim();
+        if (!isClaimedEssencer(raw)) return;
+
+        const key = raw.toLowerCase();
+        if (!names.has(key)) names.set(key, raw);
+    });
+
+    return [...names.values()].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+};
 
 interface TopChampion {
     championId: number;
@@ -97,8 +113,7 @@ const Champions: React.FC = () => {
     const [accountSearchTerm, setAccountSearchTerm] = useState('');
     const [loading, setLoading] = useState(true);
     const [viewState, setViewState] = useState<ViewState>('list');
-    const [listMode, setListMode] = useState<ListMode>('account');
-    const [, setMasteryUpdateTrigger] = useState(0); // Force re-render on mastery change
+    const [listMode, setListMode] = useState<ListMode>('essencer');
 
     // Load data function (reusable)
     const loadData = async () => {
@@ -107,20 +122,19 @@ const Champions: React.FC = () => {
 
             // Don't invalidate cache - keep local changes
 
-            const [championsData, masteriesData, essencerNames] = await Promise.all([
+            const [championsData, masteriesData, rankedsData] = await Promise.all([
                 fetchChampions(),
                 masteryCacheService.getMasteries(),
-                getEssencerList(),
+                fetchRankedData(),
                 loadFavoritesFromFile() // Load favorites from JSON file
             ]);
-
-            // Also load rankeds to calculate total mastery
-            const rankedsResponse = await fetch('/data/rankeds.json');
-            const rankedsData: RankedAccount[] = await rankedsResponse.json();
 
             setChampions(championsData);
             setMasteryData(masteriesData);
             setRankedAccounts(rankedsData);
+
+            // Essencers come from ranked assignments so new names appear automatically
+            const essencerNames = collectAssignedEssencerNames(rankedsData);
 
             // Build essencer data with their favorites and total mastery
             const essencerDataList: EssencerData[] = essencerNames.map(name => {
@@ -154,9 +168,13 @@ const Champions: React.FC = () => {
         }
     };
 
-    // Load data on mount
+    // Load data on mount, and keep mastery in sync with the Mastery page
     useEffect(() => {
+        const unsubscribe = masteryCacheService.subscribe((data) => {
+            setMasteryData(data);
+        });
         loadData();
+        return unsubscribe;
     }, []);
 
     // Reload when coming back to the tab — wait a bit so in-flight Sheet writes finish
@@ -166,8 +184,9 @@ const Champions: React.FC = () => {
             if (document.visibilityState !== 'visible') return;
             if (timer) clearTimeout(timer);
             timer = setTimeout(() => {
-                masteryCacheService.invalidateCache();
-                loadData();
+                void masteryCacheService.refresh().finally(() => {
+                    loadData();
+                });
             }, 1500);
         };
 
@@ -251,10 +270,11 @@ const Champions: React.FC = () => {
         setSelectedEssencer(essencerName);
         setViewState('essencer');
         
-        // Auto-select first champion if available
+        // Auto-select the champion with the most mastery for this essencer
         const favorites = getEssencerFavorites(essencerName);
         if (favorites.length > 0) {
-            setSelectedChampion(favorites[0]);
+            const sorted = [...favorites].sort((a, b) => compareEssencerChampionMastery(essencerName, a, b));
+            setSelectedChampion(sorted[0]);
         } else {
             setSelectedChampion(null);
         }
@@ -280,15 +300,13 @@ const Champions: React.FC = () => {
     // Get current essencer data
     const currentEssencer = essencers.find(e => e.name === selectedEssencer);
 
-    // Get favorites sorted by total mastery (highest first)
+    // Get favorites sorted by this essencer's mastery, highest first
     const getSortedFavorites = (): number[] => {
         if (!currentEssencer) return [];
-        
-        return [...currentEssencer.favorites].sort((a, b) => {
-            const statsA = getChampionMasteryStats(a);
-            const statsB = getChampionMasteryStats(b);
-            return statsB.current - statsA.current;
-        });
+
+        return [...currentEssencer.favorites].sort((a, b) =>
+            compareEssencerChampionMastery(currentEssencer.name, a, b)
+        );
     };
 
     // Clean account name (remove GEM prefix and #tag suffix)
@@ -364,22 +382,48 @@ const Champions: React.FC = () => {
             });
         });
 
-        // Sort: owned first (by mastery level descending), then not owned (alphabetically)
+        // Sort left to right: highest mastery first, then mastery points
         return details.sort((a, b) => {
             if (a.isOwned && !b.isOwned) return -1;
             if (!a.isOwned && b.isOwned) return 1;
-            if (a.isOwned && b.isOwned) return b.masteryLevel - a.masteryLevel;
+            if (a.isOwned && b.isOwned) {
+                if (b.masteryLevel !== a.masteryLevel) return b.masteryLevel - a.masteryLevel;
+                if (b.masteryPoints !== a.masteryPoints) return b.masteryPoints - a.masteryPoints;
+            }
             return a.accountName.localeCompare(b.accountName);
         });
     };
 
-    // Calculate total mastery and max possible for a champion
-    const getChampionMasteryStats = (champId: number): { current: number; max: number } => {
+    // Sum mastery points for the selected essencer on one champion
+    const getEssencerChampionPoints = (essencerName: string, champId: number): number => {
+        const riotId = getRiotIdForChampion(champId);
+        const ownerKey = essencerName.trim().toLowerCase();
+
+        return rankedAccounts.reduce((sum, account) => {
+            const owner = (account.name || account.essencer || '').trim().toLowerCase();
+            if (owner !== ownerKey) return sum;
+
+            const mastery = masteryData.find(
+                (m) => m.ranked_id === account.id && m.champion_id === riotId
+            );
+            return sum + (mastery?.champion_points ?? 0);
+        }, 0);
+    };
+
+    const accountBelongsToEssencer = (account: RankedAccount, essencerName: string): boolean => {
+        const owner = (account.name || account.essencer || '').trim().toLowerCase();
+        return owner === essencerName.trim().toLowerCase();
+    };
+
+    // Calculate this essencer's mastery and max possible for a champion
+    const getChampionMasteryStats = (champId: number, essencerName?: string): { current: number; max: number } => {
         const riotId = getRiotIdForChampion(champId);
         let current = 0;
         let accountsWithMastery = 0;
 
         rankedAccounts.forEach(account => {
+            if (essencerName && !accountBelongsToEssencer(account, essencerName)) return;
+
             const mastery = masteryData.find(m => 
                 m.ranked_id === account.id && m.champion_id === riotId
             );
@@ -393,6 +437,17 @@ const Champions: React.FC = () => {
         // Max is 10 per account that has any mastery
         const max = accountsWithMastery * 10;
         return { current, max };
+    };
+
+    // Highest mastery first for one essencer; mastery points break ties
+    const compareEssencerChampionMastery = (essencerName: string, champA: number, champB: number): number => {
+        const statsA = getChampionMasteryStats(champA, essencerName);
+        const statsB = getChampionMasteryStats(champB, essencerName);
+        if (statsB.current !== statsA.current) return statsB.current - statsA.current;
+
+        const pointsA = getEssencerChampionPoints(essencerName, champA);
+        const pointsB = getEssencerChampionPoints(essencerName, champB);
+        return pointsB - pointsA;
     };
 
     // Toggle selected champion for details view
@@ -409,7 +464,7 @@ const Champions: React.FC = () => {
     const updateMasteryLevel = (rankedId: number, championId: number, delta: number) => {
         const riotId = getRiotIdForChampion(championId);
         const account = rankedAccounts.find((a) => a.id === rankedId);
-        const existing = masteryData.find(
+        const existing = masteryCacheService.getSnapshot().find(
             (m) => m.ranked_id === rankedId && m.champion_id === riotId
         );
         const currentLevel = existing?.champion_level ?? 0;
@@ -430,15 +485,15 @@ const Champions: React.FC = () => {
                   last_play_time: new Date().toISOString(),
               };
 
-        const nextMasteries = existing
-            ? masteryData.map((m) =>
-                  m.ranked_id === rankedId && m.champion_id === riotId ? changed : m
-              )
-            : [...masteryData, changed];
+        void masteryCacheService.persistMasteries([changed])
+            .then(() => {
+                console.log('%c✅ Mastery saved to Sheet!', 'color: #90EE90; font-weight: bold;');
+            })
+            .catch((err) => {
+                console.error('Mastery save failed:', err);
+            });
 
-        setMasteryData(nextMasteries);
-        setMasteryUpdateTrigger((prev) => prev + 1);
-
+        const nextMasteries = masteryCacheService.getSnapshot();
         setEssencers((prev) =>
             prev.map((e) => {
                 const favorites = getEssencerFavorites(e.name);
@@ -454,15 +509,6 @@ const Champions: React.FC = () => {
                 return { ...e, totalMastery };
             })
         );
-
-        void updateMasteries([changed], 'set')
-            .then(() => {
-                masteryCacheService.invalidateCache();
-                console.log('%c✅ Mastery saved to Sheet!', 'color: #90EE90; font-weight: bold;');
-            })
-            .catch((err) => {
-                console.error('Mastery save failed:', err);
-            });
     };
 
     if (loading) {
@@ -487,16 +533,6 @@ const Champions: React.FC = () => {
                         <div className={styles.mode__tabs}>
                             <button
                                 type="button"
-                                className={`${styles.mode__tab} ${listMode === 'account' ? styles.mode__tab__active : ''}`}
-                                onClick={() => {
-                                    playClickSound();
-                                    setListMode('account');
-                                }}
-                            >
-                                Account
-                            </button>
-                            <button
-                                type="button"
                                 className={`${styles.mode__tab} ${listMode === 'essencer' ? styles.mode__tab__active : ''}`}
                                 onClick={() => {
                                     playClickSound();
@@ -504,6 +540,16 @@ const Champions: React.FC = () => {
                                 }}
                             >
                                 Essencer
+                            </button>
+                            <button
+                                type="button"
+                                className={`${styles.mode__tab} ${listMode === 'account' ? styles.mode__tab__active : ''}`}
+                                onClick={() => {
+                                    playClickSound();
+                                    setListMode('account');
+                                }}
+                            >
+                                Account
                             </button>
                         </div>
 
@@ -606,7 +652,8 @@ const Champions: React.FC = () => {
                         {/* Champions grid in header - sorted by mastery */}
                         <div className={styles.favorites__grid}>
                             {getSortedFavorites().map(champId => {
-                                const stats = getChampionMasteryStats(champId);
+                                const stats = getChampionMasteryStats(champId, currentEssencer.name);
+                                const points = getEssencerChampionPoints(currentEssencer.name, champId);
                                 const isSelected = selectedChampion === champId;
                                 
                                 return (
@@ -615,22 +662,29 @@ const Champions: React.FC = () => {
                                         className={`${styles.favorite__card} ${isSelected ? styles.selected : ''}`}
                                         onClick={() => toggleChampionDetails(champId)}
                                     >
-                                        <img
-                                            src={getChampionImage(champId)}
-                                            alt="Champion"
-                                            className={styles.favorite__card__img}
-                                            onError={(e) => {
-                                                (e.target as HTMLImageElement).src = '/images/bg/bg.png';
-                                            }}
-                                        />
-                                        <img
-                                            src="/images/frames/account-champion-frame.png"
-                                            alt="Frame"
-                                            className={styles.favorite__card__frame}
-                                        />
-                                        <span className={styles.favorite__card__stats}>
-                                            {stats.current}/{stats.max}
-                                        </span>
+                                        <div className={styles.favorite__card__portrait}>
+                                            <img
+                                                src={getChampionImage(champId)}
+                                                alt="Champion"
+                                                className={styles.favorite__card__img}
+                                                onError={(e) => {
+                                                    (e.target as HTMLImageElement).src = '/images/bg/bg.png';
+                                                }}
+                                            />
+                                            <img
+                                                src="/images/frames/account-champion-frame.png"
+                                                alt="Frame"
+                                                className={styles.favorite__card__frame}
+                                            />
+                                        </div>
+                                        <div className={styles.favorite__card__info}>
+                                            <span className={styles.favorite__card__stats}>
+                                                {stats.current}/{stats.max}
+                                            </span>
+                                            <span className={styles.favorite__card__points}>
+                                                {points.toLocaleString('es-AR')}
+                                            </span>
+                                        </div>
                                     </div>
                                 );
                             })}
@@ -749,7 +803,6 @@ const Champions: React.FC = () => {
                 </div>
             )}
 
-            <CacheStatus />
         </div>
     );
 };
