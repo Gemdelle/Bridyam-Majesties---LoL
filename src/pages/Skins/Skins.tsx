@@ -16,6 +16,7 @@ import {
   getBlockedChampions,
   firstAvailableSkin,
   addManualAccountSkin,
+  hideAccountSkin,
   invalidateAccountSkinsCache,
   invalidateSkinsCache,
   FEATURED_PRIORITY_ORDER,
@@ -35,7 +36,7 @@ import {
 import { fetchRankedData } from '../../services/apiRankedsService';
 import { assetUrl } from '../../utils/assetUrl';
 
-type ViewState = 'featured' | 'other' | 'family' | 'account' | 'team';
+type ViewState = 'featured' | 'other' | 'family' | 'account' | 'team' | 'champion';
 
 interface SplashFit {
   x: number; // object-position % horizontal
@@ -51,6 +52,38 @@ const prettyAccountName = (username: string): string => {
   if (!cleaned) return '';
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase();
 };
+
+const formatEssencerLabel = (essencer?: string): string => {
+  const value = String(essencer || '').trim();
+  if (!value || value === '-') return '';
+  return value.charAt(0).toUpperCase() + value.slice(1).toLowerCase();
+};
+
+const formatAccountSelectLabel = (username: string, essencer?: string): string => {
+  const name = username.toUpperCase();
+  const essencerLabel = formatEssencerLabel(essencer);
+  return essencerLabel ? `${name} ${essencerLabel}` : name;
+};
+
+const AccountLabel: React.FC<{
+  username: string;
+  essencer?: string;
+  title?: boolean;
+}> = ({ username, essencer, title }) => {
+  const name = title ? prettyAccountName(username).toUpperCase() : username.toUpperCase();
+  const essencerLabel = formatEssencerLabel(essencer);
+  return (
+    <>
+      <span className={styles.account__name}>{name}</span>
+      {essencerLabel ? (
+        <>
+          {' '}
+          <em className={styles.account__essencer}>{essencerLabel}</em>
+        </>
+      ) : null}
+    </>
+  );
+};
 const FEATURED_COLS = 6;
 const FEATURED_ROWS = 2;
 const FEATURED_PAGE_SIZE = FEATURED_COLS * FEATURED_ROWS;
@@ -63,6 +96,24 @@ const champKey = (name: string) =>
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .trim();
+
+const champInitials = (name: string): string =>
+  champKey(name)
+    .split(/[\s'-]+/)
+    .filter(Boolean)
+    .map((word) => word[0])
+    .join('');
+
+const champMatchesQuery = (champName: string, query: string): boolean => {
+  const name = champKey(champName);
+  const q = champKey(query);
+  if (!q) return false;
+  if (name.includes(q)) return true;
+  const compactName = name.replace(/[^a-z0-9]/g, '');
+  const compactQuery = q.replace(/[^a-z0-9]/g, '');
+  if (compactQuery && compactName.includes(compactQuery)) return true;
+  return q.length >= 2 && champInitials(champName) === q;
+};
 
 const loadSplashFits = (): Record<string, SplashFit> => {
   try {
@@ -314,6 +365,76 @@ const RoleSlot: React.FC<{
   );
 };
 
+const AccountSelect: React.FC<{
+  value: number | '';
+  options: { id: number; username: string; essencer?: string }[];
+  onChange: (value: string) => void;
+}> = ({ value, options, onChange }) => {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const selected = options.find((account) => account.id === value);
+
+  useEffect(() => {
+    const onDoc = (event: MouseEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDoc);
+    return () => document.removeEventListener('mousedown', onDoc);
+  }, []);
+
+  return (
+    <div className={styles.account__select} ref={rootRef}>
+      <button
+        type="button"
+        className={styles.account__select__trigger}
+        aria-label="Skins by account"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <span className={styles.account__select__label}>
+          {selected ? (
+            <AccountLabel username={selected.username} essencer={selected.essencer} />
+          ) : (
+            'Skins by account…'
+          )}
+        </span>
+        <span className={styles.account__select__chevron}>▾</span>
+      </button>
+      {open && (
+        <div className={styles.account__select__menu} role="listbox">
+          <button
+            type="button"
+            className={`${styles.account__select__option} ${
+              value === '' ? styles.account__select__option__active : ''
+            }`}
+            onClick={() => {
+              onChange('');
+              setOpen(false);
+            }}
+          >
+            Skins by account…
+          </button>
+          {options.map((account) => (
+            <button
+              key={account.id}
+              type="button"
+              className={`${styles.account__select__option} ${
+                account.id === value ? styles.account__select__option__active : ''
+              }`}
+              onClick={() => {
+                onChange(String(account.id));
+                setOpen(false);
+              }}
+            >
+              <AccountLabel username={account.username} essencer={account.essencer} />
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const Skins: React.FC = () => {
   const [families, setFamilies] = useState<SkinFamily[]>([]);
   const [accountSkins, setAccountSkins] = useState<AccountSkins[]>([]);
@@ -336,6 +457,8 @@ const Skins: React.FC = () => {
   const [otherPage, setOtherPage] = useState(0);
   const [splashFits, setSplashFits] = useState<Record<string, SplashFit>>(() => loadSplashFits());
   const [filterAccountId, setFilterAccountId] = useState<number | ''>('');
+  const [championQuery, setChampionQuery] = useState('');
+  const [championPage, setChampionPage] = useState(0);
   const [updating, setUpdating] = useState(false);
   const [accountPage, setAccountPage] = useState(0);
   const [teamPicks, setTeamPicks] = useState<Partial<Record<LaneRole, number>>>({});
@@ -649,6 +772,54 @@ const Skins: React.FC = () => {
     return selectedAccountSkins.skins.slice(start, start + ACCOUNT_PAGE_SIZE);
   }, [selectedAccountSkins, accountPage]);
 
+  const championSkinResults = useMemo(() => {
+    const query = championQuery.trim().toLowerCase();
+    if (!query) return [];
+
+    const rows: {
+      skin: OwnedSkin;
+      familyName: string;
+      familyOrder: number;
+      familySort: number;
+      rankedId: number;
+      username: string;
+      essencer?: string;
+    }[] = [];
+
+    accountSkins.forEach((account) => {
+      const info = rankedLookup.get(account.ranked_id);
+      account.skins.forEach((skin) => {
+        if (!champMatchesQuery(skin.champName, query)) return;
+        const family = findFamilyForSkin(skin, families);
+        rows.push({
+          skin,
+          familyName: family?.name || 'OTHER',
+          familyOrder: family ? familyDisplayOrderIndex(family.name, family.featured) : 9999,
+          familySort: family?.sortOrder ?? family?.id ?? 9999,
+          rankedId: account.ranked_id,
+          username: info?.username || account.username,
+          essencer: info?.essencer,
+        });
+      });
+    });
+
+    return rows.sort(
+      (a, b) =>
+        a.familyOrder - b.familyOrder ||
+        a.familySort - b.familySort ||
+        a.familyName.localeCompare(b.familyName) ||
+        a.skin.name.localeCompare(b.skin.name, undefined, { sensitivity: 'base' }) ||
+        a.username.localeCompare(b.username)
+    );
+  }, [championQuery, accountSkins, rankedLookup, families]);
+
+  const championPageCount = Math.max(1, Math.ceil(championSkinResults.length / ACCOUNT_PAGE_SIZE));
+
+  const pagedChampionSkins = useMemo(() => {
+    const start = championPage * ACCOUNT_PAGE_SIZE;
+    return championSkinResults.slice(start, start + ACCOUNT_PAGE_SIZE);
+  }, [championSkinResults, championPage]);
+
   useEffect(() => {
     setAccountPage(0);
   }, [filterAccountId]);
@@ -656,6 +827,14 @@ const Skins: React.FC = () => {
   useEffect(() => {
     if (accountPage > accountPageCount - 1) setAccountPage(0);
   }, [accountPage, accountPageCount]);
+
+  useEffect(() => {
+    setChampionPage(0);
+  }, [championQuery]);
+
+  useEffect(() => {
+    if (championPage > championPageCount - 1) setChampionPage(0);
+  }, [championPage, championPageCount]);
 
   const refreshSkins = async () => {
     try {
@@ -690,6 +869,7 @@ const Skins: React.FC = () => {
 
   const goFamilies = () => {
     setFilterAccountId('');
+    setChampionQuery('');
     setSearchTerm('');
     setSelectedFamily(null);
     setRoleTeam([]);
@@ -699,6 +879,7 @@ const Skins: React.FC = () => {
 
   const goOther = () => {
     setFilterAccountId('');
+    setChampionQuery('');
     setSearchTerm('');
     setSelectedFamily(null);
     setRoleTeam([]);
@@ -708,6 +889,7 @@ const Skins: React.FC = () => {
 
   const goTeam = () => {
     setFilterAccountId('');
+    setChampionQuery('');
     setSearchTerm('');
     setSelectedFamily(null);
     setRoleTeam([]);
@@ -716,6 +898,7 @@ const Skins: React.FC = () => {
   };
 
   const onAccountFilterChange = (value: string) => {
+    setChampionQuery('');
     if (!value) {
       goFamilies();
       return;
@@ -727,6 +910,62 @@ const Skins: React.FC = () => {
     setRoleSelections({});
     setViewState('account');
   };
+
+  const onChampionSearch = (value: string) => {
+    setChampionQuery(value);
+    setSelectedFamily(null);
+    setRoleTeam([]);
+    setRoleSelections({});
+    if (value.trim()) {
+      setViewState('champion');
+      return;
+    }
+    if (filterAccountId !== '') {
+      setViewState('account');
+      return;
+    }
+    setViewState('featured');
+  };
+
+  const removeSkin = async (rankedId: number, username: string, skinName: string) => {
+    const ok = window.confirm(`Remove ${skinName}?`);
+    if (!ok) return;
+    try {
+      const next = await hideAccountSkin({ rankedId, username, skinName });
+      setAccountSkins(next);
+    } catch (err) {
+      console.error('Could not remove skin:', err);
+      window.alert('Could not save this delete for everyone yet.');
+    }
+  };
+
+  const renderSkinDelete = (rankedId: number, username: string, skinName: string) => (
+    <button
+      type="button"
+      className={styles.account__skin__delete}
+      aria-label={`Remove ${skinName}`}
+      title="Remove skin"
+      onClick={(event) => {
+        event.stopPropagation();
+        void removeSkin(rankedId, username, skinName);
+      }}
+    >
+      ×
+    </button>
+  );
+
+  const renderChampionSearch = () => (
+    <div className={styles.champ__search}>
+      <input
+        type="text"
+        placeholder="Search skins by champion..."
+        value={championQuery}
+        onChange={(e) => onChampionSearch(e.target.value)}
+        className={styles.search__input}
+        aria-label="Search skins by champion"
+      />
+    </div>
+  );
 
   const renderListToolbar = (mode: 'featured' | 'other' | 'team') => (
     <div className={styles.content__top}>
@@ -762,20 +1001,12 @@ const Skins: React.FC = () => {
           />
         </div>
       )}
-      <select
-        className={styles.account__select}
-        value={filterAccountId === '' ? '' : String(filterAccountId)}
-        onChange={(e) => onAccountFilterChange(e.target.value)}
-        aria-label="Skins by account"
-      >
-        <option value="">Skins by account…</option>
-        {accountOptions.map((a) => (
-          <option key={a.id} value={a.id}>
-            {a.username}
-            {a.essencer && a.essencer !== '-' ? ` · ${a.essencer}` : ''}
-          </option>
-        ))}
-      </select>
+      <AccountSelect
+        value={filterAccountId}
+        options={accountOptions}
+        onChange={onAccountFilterChange}
+      />
+      {renderChampionSearch()}
       <button type="button" className={styles.other__button} onClick={openAddSkinModal}>
         Add skin
       </button>
@@ -999,34 +1230,35 @@ const Skins: React.FC = () => {
     );
   };
 
-  const renderPager = (page: number, pageCount: number, onPrev: () => void, onNext: () => void) =>
-    pageCount > 1 ? (
-      <div className={styles.pager}>
-        {page > 0 && (
-          <button
-            type="button"
-            className={`${styles.pager__arrow} ${styles.pager__arrow__up}`}
-            onClick={onPrev}
-            aria-label="Previous page"
-          >
-            ›
-          </button>
-        )}
+  const renderPager = (page: number, pageCount: number, onPrev: () => void, onNext: () => void) => (
+    <div className={styles.pager}>
+      {pageCount > 1 && page > 0 && (
+        <button
+          type="button"
+          className={`${styles.pager__arrow} ${styles.pager__arrow__up}`}
+          onClick={onPrev}
+          aria-label="Previous page"
+        >
+          ›
+        </button>
+      )}
+      {pageCount > 1 && (
         <span className={styles.pager__meta}>
           {page + 1}/{pageCount}
         </span>
-        {page < pageCount - 1 && (
-          <button
-            type="button"
-            className={`${styles.pager__arrow} ${styles.pager__arrow__down}`}
-            onClick={onNext}
-            aria-label="Next page"
-          >
-            ›
-          </button>
-        )}
-      </div>
-    ) : null;
+      )}
+      {pageCount > 1 && page < pageCount - 1 && (
+        <button
+          type="button"
+          className={`${styles.pager__arrow} ${styles.pager__arrow__down}`}
+          onClick={onNext}
+          aria-label="Next page"
+        >
+          ›
+        </button>
+      )}
+    </div>
+  );
 
   return (
     <div className={styles.page}>
@@ -1087,33 +1319,26 @@ const Skins: React.FC = () => {
             <button type="button" className={styles.other__button} onClick={goTeam}>
               Team
             </button>
-            <select
-              className={styles.account__select}
-              value={String(filterAccountId)}
-              onChange={(e) => onAccountFilterChange(e.target.value)}
-              aria-label="Skins by account"
-            >
-              <option value="">Skins by account…</option>
-              {accountOptions.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.username}
-                  {a.essencer && a.essencer !== '-' ? ` · ${a.essencer}` : ''}
-                </option>
-              ))}
-            </select>
+            <AccountSelect
+              value={filterAccountId}
+              options={accountOptions}
+              onChange={onAccountFilterChange}
+            />
+            {renderChampionSearch()}
             <button type="button" className={styles.other__button} onClick={openAddSkinModal}>
               Add skin
             </button>
             <div className={styles.account__header}>
               <h2 className={styles.account__title}>
-                {prettyAccountName(selectedAccountSkins.username)}
-                {selectedAccountSkins.essencer && selectedAccountSkins.essencer !== '-'
-                  ? ` · ${selectedAccountSkins.essencer}`
-                  : ''}
+                <AccountLabel
+                  username={selectedAccountSkins.username}
+                  essencer={selectedAccountSkins.essencer}
+                  title
+                />
               </h2>
               <p className={styles.account__meta}>
-                {selectedAccountSkins.skins.length} skin
-                {selectedAccountSkins.skins.length === 1 ? '' : 's'}
+                {selectedAccountSkins.skins.length}{' '}
+                {selectedAccountSkins.skins.length === 1 ? 'skin' : 'skins'}
               </p>
             </div>
           </div>
@@ -1150,11 +1375,15 @@ const Skins: React.FC = () => {
                         alt=""
                         className={styles.account__skin__frame}
                       />
+                      {renderSkinDelete(
+                        selectedAccountSkins.rankedId,
+                        selectedAccountSkins.username,
+                        skin.name
+                      )}
                     </div>
                     <div className={styles.account__skin__caption}>
                       <em className={styles.account__skin__family}>{familyName}</em>
                       <strong>{skin.name}</strong>
-                      <span>{skin.champName}</span>
                     </div>
                   </div>
                 ))}
@@ -1167,6 +1396,92 @@ const Skins: React.FC = () => {
               accountPageCount,
               () => setAccountPage((p) => Math.max(0, p - 1)),
               () => setAccountPage((p) => Math.min(accountPageCount - 1, p + 1))
+            )}
+        </div>
+      )}
+
+      {viewState === 'champion' && (
+        <div className={`${styles.container} ${styles.list__container}`}>
+          <div className={styles.content__top}>
+            <button type="button" className={styles.other__button} onClick={goFamilies}>
+              Families
+            </button>
+            <button type="button" className={styles.other__button} onClick={goOther}>
+              Other
+            </button>
+            <button type="button" className={styles.other__button} onClick={goTeam}>
+              Team
+            </button>
+            <AccountSelect
+              value={filterAccountId}
+              options={accountOptions}
+              onChange={onAccountFilterChange}
+            />
+            {renderChampionSearch()}
+            <button type="button" className={styles.other__button} onClick={openAddSkinModal}>
+              Add skin
+            </button>
+            <div className={styles.account__header}>
+              <h2 className={styles.account__title}>{championQuery.trim()}</h2>
+              <p className={styles.account__meta}>
+                {championSkinResults.length}{' '}
+                {championSkinResults.length === 1 ? 'skin' : 'skins'}
+              </p>
+            </div>
+          </div>
+          <div className={`${styles.content} ${styles.account__content}`}>
+            {championSkinResults.length === 0 ? (
+              <div className={styles.no__results}>
+                <p>No skins found for this champion.</p>
+              </div>
+            ) : (
+              <div className={styles.account__skins__grid}>
+                {pagedChampionSkins.map(({ skin, familyName, rankedId, username, essencer }) => (
+                  <div key={`${rankedId}-${skin.name}-${skin.champName}`} className={styles.account__skin__card}>
+                    <div className={styles.account__skin__stage}>
+                      <div className={styles.account__skin__art}>
+                        {skin.imageUrl ? (
+                          <img
+                            src={skin.imageUrl}
+                            alt={skin.name}
+                            onError={(e) => {
+                              const img = e.currentTarget;
+                              if (img.src.includes('/splash/')) {
+                                img.src = img.src.replace('/splash/', '/loading/');
+                              } else {
+                                img.style.visibility = 'hidden';
+                              }
+                            }}
+                          />
+                        ) : (
+                          <div className={styles.account__skin__empty}>—</div>
+                        )}
+                      </div>
+                      <img
+                        src={assetUrl('images/frames/skin-frame-thin.png')}
+                        alt=""
+                        className={styles.account__skin__frame}
+                      />
+                      {renderSkinDelete(rankedId, username, skin.name)}
+                    </div>
+                    <div className={styles.account__skin__caption}>
+                      <em className={styles.account__skin__family}>{familyName}</em>
+                      <strong>{skin.name}</strong>
+                      <span>
+                        <AccountLabel username={username} essencer={essencer} title />
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          {championSkinResults.length > 0 &&
+            renderPager(
+              championPage,
+              championPageCount,
+              () => setChampionPage((p) => Math.max(0, p - 1)),
+              () => setChampionPage((p) => Math.min(championPageCount - 1, p + 1))
             )}
         </div>
       )}
@@ -1322,11 +1637,7 @@ const Skins: React.FC = () => {
                 Account
                 <input
                   type="text"
-                  value={`${lockedAccount.username}${
-                    lockedAccount.essencer && lockedAccount.essencer !== '-'
-                      ? ` · ${lockedAccount.essencer}`
-                      : ''
-                  }`}
+                  value={formatAccountSelectLabel(lockedAccount.username, lockedAccount.essencer)}
                   readOnly
                 />
               </label>
@@ -1342,8 +1653,7 @@ const Skins: React.FC = () => {
                   <option value="">Select account…</option>
                   {accountOptions.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.username}
-                      {a.essencer && a.essencer !== '-' ? ` · ${a.essencer}` : ''}
+                      {formatAccountSelectLabel(a.username, a.essencer)}
                     </option>
                   ))}
                 </select>

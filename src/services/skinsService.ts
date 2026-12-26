@@ -124,15 +124,68 @@ export const fetchAccountSkins = async (): Promise<AccountSkins[]> => {
       const data: AccountSkinsFile = await res.json();
       base = data.accounts || [];
     }
-    ownershipCache = await mergeSheetAndManualSkins(base);
+    const sheet = await fetchSkinsPayloadFromSheet();
+    sheetHiddenSkins = sheet.hidden;
+    sheetSupportsHiddenSkins = sheet.supportsHidden;
+    ownershipCache = applyHiddenSkins(mergeEntriesIntoAccounts(base, [...sheet.skins, ...loadManualSkins()]));
     return ownershipCache;
   } catch {
-    ownershipCache = await mergeSheetAndManualSkins([]);
+    const sheet = await fetchSkinsPayloadFromSheet();
+    sheetHiddenSkins = sheet.hidden;
+    sheetSupportsHiddenSkins = sheet.supportsHidden;
+    ownershipCache = applyHiddenSkins(mergeEntriesIntoAccounts([], [...sheet.skins, ...loadManualSkins()]));
     return ownershipCache;
   }
 };
 
 const MANUAL_SKINS_KEY = 'bridyam-manual-account-skins-v1';
+const HIDDEN_SKINS_KEY = 'bridyam-hidden-account-skins-v1';
+
+const hiddenSkinKey = (rankedId: number, username: string, skinName: string): string =>
+  `${rankedId || username.trim().toLowerCase()}::${skinName.trim().toLowerCase()}`;
+
+const loadHiddenSkinKeys = (): Set<string> => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(HIDDEN_SKINS_KEY) || '[]') as string[];
+    return new Set(Array.isArray(raw) ? raw : []);
+  } catch {
+    return new Set();
+  }
+};
+
+type HiddenSkinRow = {
+  ranked_id: number;
+  username: string;
+  skin_name: string;
+};
+
+let sheetHiddenSkins: HiddenSkinRow[] = [];
+let sheetSupportsHiddenSkins = false;
+
+const hiddenRowMatches = (
+  account: AccountSkins,
+  skinName: string,
+  row: HiddenSkinRow
+): boolean => {
+  if (row.skin_name.trim().toLowerCase() !== skinName.trim().toLowerCase()) return false;
+  if (row.ranked_id && account.ranked_id && row.ranked_id === account.ranked_id) return true;
+  return Boolean(
+    row.username &&
+      account.username &&
+      row.username.trim().toLowerCase() === account.username.trim().toLowerCase()
+  );
+};
+
+const applyHiddenSkins = (accounts: AccountSkins[]): AccountSkins[] => {
+  const hidden = loadHiddenSkinKeys();
+  return accounts.map((account) => ({
+    ...account,
+    skins: (account.skins || []).filter((skin) => {
+      if (hidden.has(hiddenSkinKey(account.ranked_id, account.username, skin.name))) return false;
+      return !sheetHiddenSkins.some((row) => hiddenRowMatches(account, skin.name, row));
+    }),
+  }));
+};
 
 type ManualSkinEntry = {
   ranked_id: number;
@@ -216,7 +269,11 @@ const mapSheetSkinRow = async (row: {
   };
 };
 
-const fetchManualSkinsFromSheet = async (): Promise<ManualSkinEntry[]> => {
+const fetchSkinsPayloadFromSheet = async (): Promise<{
+  skins: ManualSkinEntry[];
+  hidden: HiddenSkinRow[];
+  supportsHidden: boolean;
+}> => {
   try {
     const { SHEETS_WINS_URL } = await import('./sheetsWinsService');
     // Prefer dedicated resource; fall back to main payload.skins (after redeploy)
@@ -225,25 +282,38 @@ const fetchManualSkinsFromSheet = async (): Promise<ManualSkinEntry[]> => {
       `${SHEETS_WINS_URL}?t=${Date.now()}`,
     ];
     let rows: unknown[] = [];
+    let hidden: HiddenSkinRow[] = [];
+    let supportsHidden = false;
+    let found = false;
     for (const url of urls) {
       const response = await fetch(url, { cache: 'no-store' });
       if (!response.ok) continue;
       const payload = await response.json();
       if (payload?.ok && Array.isArray(payload.skins)) {
         rows = payload.skins;
+        supportsHidden = Array.isArray(payload.hiddenSkins);
+        hidden = supportsHidden
+          ? (payload.hiddenSkins as Array<Record<string, unknown>>).map((row) => ({
+              ranked_id: Number(row.ranked_id) || 0,
+              username: String(row.username || '').trim(),
+              skin_name: String(row.skin_name || '').trim(),
+            })).filter((row) => row.skin_name)
+          : [];
+        found = true;
         break;
       }
     }
+    if (!found) return { skins: [], hidden: [], supportsHidden: false };
 
     const entries: ManualSkinEntry[] = [];
     for (const row of rows as Array<Record<string, unknown>>) {
       const mapped = await mapSheetSkinRow(row as Parameters<typeof mapSheetSkinRow>[0]);
       if (mapped) entries.push(mapped);
     }
-    return entries;
+    return { skins: entries, hidden, supportsHidden };
   } catch (err) {
-    console.warn('fetchManualSkinsFromSheet failed:', err);
-    return [];
+    console.warn('fetchSkinsPayloadFromSheet failed:', err);
+    return { skins: [], hidden: [], supportsHidden: false };
   }
 };
 
@@ -297,10 +367,12 @@ const mergeEntriesIntoAccounts = (
 };
 
 const mergeSheetAndManualSkins = async (accounts: AccountSkins[]): Promise<AccountSkins[]> => {
-  const fromSheet = await fetchManualSkinsFromSheet();
+  const sheet = await fetchSkinsPayloadFromSheet();
+  sheetHiddenSkins = sheet.hidden;
+  sheetSupportsHiddenSkins = sheet.supportsHidden;
   const fromLocal = loadManualSkins();
   // Local last so just-added skins (with art) win over empty Sheet rows
-  return mergeEntriesIntoAccounts(accounts, [...fromSheet, ...fromLocal]);
+  return mergeEntriesIntoAccounts(accounts, [...sheet.skins, ...fromLocal]);
 };
 
 export const invalidateAccountSkinsCache = () => {
@@ -366,6 +438,67 @@ export const addManualAccountSkin = async (input: {
 
   invalidateAccountSkinsCache();
   return fetchAccountSkins();
+};
+
+const skinStillVisible = (
+  accounts: AccountSkins[],
+  rankedId: number,
+  username: string,
+  skinName: string
+): boolean =>
+  accounts.some((account) => {
+    const sameAccount =
+      (rankedId > 0 && account.ranked_id === rankedId) ||
+      account.username.trim().toLowerCase() === username.trim().toLowerCase();
+    if (!sameAccount) return false;
+    return account.skins.some((skin) => skin.name.toLowerCase() === skinName.toLowerCase());
+  });
+
+/** Hide a skin for everyone. The shared list lives in the Google Sheet. */
+export const hideAccountSkin = async (input: {
+  rankedId: number;
+  username: string;
+  skinName: string;
+}): Promise<AccountSkins[]> => {
+  const skinName = String(input.skinName || '').trim();
+  const username = String(input.username || '').trim();
+  if (!skinName) throw new Error('Skin name is required');
+
+  const sheet = await fetchSkinsPayloadFromSheet();
+  sheetHiddenSkins = sheet.hidden;
+  sheetSupportsHiddenSkins = sheet.supportsHidden;
+  if (!sheetSupportsHiddenSkins) {
+    throw new Error('Public skin delete is not available until the Sheet script is updated.');
+  }
+
+  const { postToSheet } = await import('./sheetsWinsService');
+  await postToSheet({
+    action: 'hideSkin',
+    ranked_id: input.rankedId,
+    username,
+    skin_name: skinName,
+  });
+
+  const manual = loadManualSkins().filter(
+    (entry) =>
+      !(
+        entry.skin.name.toLowerCase() === skinName.toLowerCase() &&
+        (entry.ranked_id === input.rankedId ||
+          entry.username.trim().toLowerCase() === username.toLowerCase())
+      )
+  );
+  saveManualSkinsLocal(manual);
+
+  invalidateAccountSkinsCache();
+  const next = await fetchAccountSkins();
+  if (!sheetSupportsHiddenSkins || skinStillVisible(next, input.rankedId, username, skinName)) {
+    throw new Error('Public skin delete is not available until the Sheet script is updated.');
+  }
+
+  const hidden = loadHiddenSkinKeys();
+  hidden.add(hiddenSkinKey(input.rankedId, username, skinName));
+  localStorage.setItem(HIDDEN_SKINS_KEY, JSON.stringify([...hidden]));
+  return next;
 };
 
 export const fetchChampionRoles = async (): Promise<ChampionRolesFile> => {

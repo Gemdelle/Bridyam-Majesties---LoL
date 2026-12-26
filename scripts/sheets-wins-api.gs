@@ -8,6 +8,7 @@
  *   MASTERY   → ranked_id | username | champion_id | champion_level | champion_points
  *   FEED      → feed events
  *   SKINS     → ranked_id | username | skin_name | champ_name | rarity | image_url | skin_lines
+ *   HIDDEN_SKINS → ranked_id | username | skin_name
  *   VISITS    → WHEN | CITY | REGION | COUNTRY | LA_PLATA | TIMEZONE | PATH | DEVICE
  *
  * INIT_* = season baseline frozen once via action: 'freezeBaselines'
@@ -20,6 +21,7 @@ const ESSENCERS_SHEET = 'ESSENCERS';
 const MASTERY_SHEET = 'MASTERY';
 const FEED_SHEET = 'FEED';
 const SKINS_SHEET = 'SKINS';
+const HIDDEN_SKINS_SHEET = 'HIDDEN_SKINS';
 const VISITS_SHEET = 'VISITS';
 
 function getSheet_(name) {
@@ -647,6 +649,93 @@ function appendManualSkin_(item) {
   return { ok: true, duplicate: false };
 }
 
+function ensureHiddenSkinsSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(HIDDEN_SKINS_SHEET);
+  if (!sheet) {
+    sheet = ss.insertSheet(HIDDEN_SKINS_SHEET);
+    sheet.appendRow(['ranked_id', 'username', 'skin_name']);
+  }
+  return sheet;
+}
+
+function readHiddenSkinRows_() {
+  var sheet = getSheet_(HIDDEN_SKINS_SHEET);
+  if (!sheet) return [];
+  var values = sheet.getDataRange().getValues();
+  if (values.length < 2) return [];
+  var headers = values[0].map(function (h) { return String(h || '').trim().toLowerCase(); });
+  var idIdx = headers.indexOf('ranked_id');
+  var userIdx = headers.indexOf('username');
+  var nameIdx = headers.indexOf('skin_name');
+  if (nameIdx === -1) return [];
+
+  var rows = [];
+  for (var i = 1; i < values.length; i++) {
+    var skinName = String(values[i][nameIdx] || '').trim();
+    var username = userIdx >= 0 ? String(values[i][userIdx] || '').trim() : '';
+    if (!skinName) continue;
+    rows.push({
+      ranked_id: idIdx >= 0 ? Number(values[i][idIdx]) || 0 : 0,
+      username: username,
+      skin_name: skinName
+    });
+  }
+  return rows;
+}
+
+function hideAccountSkin_(item) {
+  var username = String(item.username || '').trim();
+  var skinName = String(item.skin_name || item.skinName || '').trim();
+  var rankedId = Number(item.ranked_id || item.rankedId) || 0;
+  if (!skinName || (!username && !rankedId)) {
+    return { ok: false, error: 'username or ranked_id, and skin_name required' };
+  }
+
+  var sheet = ensureHiddenSkinsSheet_();
+  var values = sheet.getDataRange().getValues();
+  for (var i = 1; i < values.length; i++) {
+    var existingId = Number(values[i][0]) || 0;
+    var existingUser = String(values[i][1] || '').trim().toLowerCase();
+    var existingName = String(values[i][2] || '').trim().toLowerCase();
+    var sameSkin = existingName === skinName.toLowerCase();
+    var sameAccount =
+      (rankedId > 0 && existingId === rankedId) ||
+      (username && existingUser === username.toLowerCase());
+    if (sameSkin && sameAccount) {
+      return { ok: true, duplicate: true };
+    }
+  }
+
+  sheet.appendRow([rankedId, username, skinName]);
+
+  // If this skin was added manually, also drop it from the SKINS tab.
+  var skinsSheet = getSheet_(SKINS_SHEET);
+  if (skinsSheet) {
+    var skinValues = skinsSheet.getDataRange().getValues();
+    var headers = (skinValues[0] || []).map(function (h) { return String(h || '').trim().toLowerCase(); });
+    var userIdx = headers.indexOf('username');
+    var nameIdx = headers.indexOf('skin_name');
+    var idIdx = headers.indexOf('ranked_id');
+    if (userIdx >= 0 && nameIdx >= 0) {
+      for (var r = skinValues.length - 1; r >= 1; r--) {
+        var rowUser = String(skinValues[r][userIdx] || '').trim().toLowerCase();
+        var rowName = String(skinValues[r][nameIdx] || '').trim().toLowerCase();
+        var rowId = idIdx >= 0 ? Number(skinValues[r][idIdx]) || 0 : 0;
+        var sameManualSkin = rowName === skinName.toLowerCase();
+        var sameManualAccount =
+          (rankedId > 0 && rowId === rankedId) ||
+          (username && rowUser === username.toLowerCase());
+        if (sameManualSkin && sameManualAccount) {
+          skinsSheet.deleteRow(r + 1);
+        }
+      }
+    }
+  }
+
+  return { ok: true, duplicate: false };
+}
+
 function doGet(e) {
   try {
     const resource = e && e.parameter && e.parameter.resource;
@@ -659,8 +748,9 @@ function doGet(e) {
     }
     if (resource === 'skins') {
       const skins = readManualSkinRows_();
+      const hiddenSkins = readHiddenSkinRows_();
       return ContentService
-        .createTextOutput(JSON.stringify({ ok: true, skins }))
+        .createTextOutput(JSON.stringify({ ok: true, skins, hiddenSkins }))
         .setMimeType(ContentService.MimeType.JSON);
     }
 
@@ -668,8 +758,9 @@ function doGet(e) {
     const essencers = readEssencerRows_();
     const masteries = readMasteryRows_();
     const skins = readManualSkinRows_();
+    const hiddenSkins = readHiddenSkinRows_();
     return ContentService
-      .createTextOutput(JSON.stringify({ ok: true, data, essencers, masteries, skins }))
+      .createTextOutput(JSON.stringify({ ok: true, data, essencers, masteries, skins, hiddenSkins }))
       .setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService
@@ -694,6 +785,15 @@ function doPost(e) {
     if (body.action === 'appendFeed' || body.feed) {
       const item = body.feed || body;
       const result = appendFeed_(item);
+      return ContentService
+        .createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // Hide a skin for everyone
+    if (body.action === 'hideSkin') {
+      const item = body.skin || body;
+      const result = hideAccountSkin_(item);
       return ContentService
         .createTextOutput(JSON.stringify(result))
         .setMimeType(ContentService.MimeType.JSON);
