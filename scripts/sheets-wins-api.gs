@@ -9,6 +9,7 @@
  *   FEED      → feed events
  *   SKINS     → ranked_id | username | skin_name | champ_name | rarity | image_url | skin_lines
  *   HIDDEN_SKINS → ranked_id | username | skin_name
+ *   EMPORIUM  → username | owned | updated_at | has_skin
  *   VISITS    → WHEN | CITY | REGION | COUNTRY | LA_PLATA | TIMEZONE | PATH | DEVICE
  *
  * INIT_* = season baseline frozen once via action: 'freezeBaselines'
@@ -22,6 +23,7 @@ const MASTERY_SHEET = 'MASTERY';
 const FEED_SHEET = 'FEED';
 const SKINS_SHEET = 'SKINS';
 const HIDDEN_SKINS_SHEET = 'HIDDEN_SKINS';
+const EMPORIUM_SHEET = 'EMPORIUM';
 const VISITS_SHEET = 'VISITS';
 
 function getSheet_(name) {
@@ -736,9 +738,94 @@ function hideAccountSkin_(item) {
   return { ok: true, duplicate: false };
 }
 
+/** Emporium checklist: one row per account, owned / has_skin = TRUE/FALSE */
+function ensureEmporiumSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(EMPORIUM_SHEET);
+  if (!sheet) {
+    sheet = ss.insertSheet(EMPORIUM_SHEET);
+    sheet.appendRow(['username', 'owned', 'updated_at', 'has_skin']);
+  } else if (String(sheet.getRange(1, 4).getValue() || '').trim() === '') {
+    sheet.getRange(1, 4).setValue('has_skin');
+  }
+  return sheet;
+}
+
+function emporiumFlag_(value) {
+  var flag = String(value === undefined || value === null ? '' : value).trim().toUpperCase();
+  return flag === 'TRUE' || flag === 'YES' || flag === '1';
+}
+
+function readEmporiumRows_() {
+  var sheet = getSheet_(EMPORIUM_SHEET);
+  if (!sheet) return [];
+  var values = sheet.getDataRange().getValues();
+  var rows = [];
+  for (var i = 1; i < values.length; i++) {
+    var username = String(values[i][0] || '').trim();
+    if (!username) continue;
+    var hasSkin = values[i][3];
+    rows.push({
+      username: username,
+      owned: emporiumFlag_(values[i][1]),
+      // Empty cell = use the default from the app
+      has_skin: hasSkin === undefined || hasSkin === '' ? null : emporiumFlag_(hasSkin)
+    });
+  }
+  return rows;
+}
+
+function setEmporium_(items) {
+  var list = Array.isArray(items) ? items : [];
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var sheet = ensureEmporiumSheet_();
+    var values = sheet.getDataRange().getValues();
+    var rowByUser = {};
+    for (var i = 1; i < values.length; i++) {
+      var key = String(values[i][0] || '').trim().toLowerCase();
+      if (key) rowByUser[key] = i + 1;
+    }
+    var nextRow = values.length + 1;
+    var now = new Date().toISOString();
+    var saved = 0;
+    for (var n = 0; n < list.length; n++) {
+      var item = list[n] || {};
+      var username = String(item.username || '').trim();
+      if (!username || !isAccountRow_(username)) continue;
+      var userKey = username.toLowerCase();
+      var row = rowByUser[userKey];
+      if (!row) {
+        row = nextRow++;
+        rowByUser[userKey] = row;
+      }
+      var current = values[row - 1] || [];
+      var owned = typeof item.owned === 'boolean' ? item.owned : emporiumFlag_(current[1]);
+      var hasSkin = typeof item.has_skin === 'boolean'
+        ? item.has_skin
+        : (current[3] === undefined ? '' : current[3]);
+      values[row - 1] = [username, owned, now, hasSkin];
+      sheet.getRange(row, 1, 1, 4).setValues([values[row - 1]]);
+      saved++;
+    }
+    SpreadsheetApp.flush();
+    return { ok: true, saved: saved };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function doGet(e) {
   try {
     const resource = e && e.parameter && e.parameter.resource;
+    if (resource === 'emporium') {
+      const accounts = readAccountRows_();
+      const emporium = readEmporiumRows_();
+      return ContentService
+        .createTextOutput(JSON.stringify({ ok: true, data: accounts, emporium, emporiumSkin: true }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
     if (resource === 'feed') {
       const limit = e && e.parameter && e.parameter.limit ? Number(e.parameter.limit) : 100;
       const feed = readFeedRows_(limit);
@@ -785,6 +872,14 @@ function doPost(e) {
     if (body.action === 'appendFeed' || body.feed) {
       const item = body.feed || body;
       const result = appendFeed_(item);
+      return ContentService
+        .createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // Emporium checklist shared for everyone
+    if (body.action === 'setEmporium') {
+      const result = setEmporium_(body.items);
       return ContentService
         .createTextOutput(JSON.stringify(result))
         .setMimeType(ContentService.MimeType.JSON);

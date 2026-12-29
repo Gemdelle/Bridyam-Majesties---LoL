@@ -18,6 +18,7 @@ import Mastery from './pages/Mastery/Mastery'
 import Ranked from './pages/Ranked/Ranked'
 import Champions from './pages/Champions/Champions'
 import Skins from './pages/Skins/Skins'
+import Emporium from './pages/Emporium/Emporium'
 import Achievements from './pages/Achievements/Achievements'
 import Redeem from './pages/Redeem/Redeem'
 import Adoption from './pages/Adoption/Adoption'
@@ -156,6 +157,14 @@ function AppContent() {
                 element={
                   <ProtectedRoute>
                     <Skins />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/emporium"
+                element={
+                  <ProtectedRoute>
+                    <Emporium />
                   </ProtectedRoute>
                 }
               />

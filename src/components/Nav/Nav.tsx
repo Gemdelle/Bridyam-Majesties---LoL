@@ -134,6 +134,9 @@ export const Nav = () => {
                     <li className={linkClass('/skins')} data-nav="skins">
                         <Link to="/skins" onClick={playClickSound}>{t('nav.skins')}</Link>
                     </li>
+                    <li className={linkClass('/emporium')} data-nav="emporium">
+                        <Link to="/emporium" onClick={playClickSound}>Emporium</Link>
+                    </li>
                     {canSeeAllNavigation && (
                         <li className={linkClass('/roulette')} data-nav="roulette">
                             <Link to="/roulette" onClick={playClickSound}>{t('nav.roulette')}</Link>
